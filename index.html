@@ -532,13 +532,15 @@
     })();
   }
 
-  // Background music, generated in the page: four slow chords with a soft arpeggio on top.
-  // Browsers only allow sound after a tap, so it starts on the viewer's first tap anywhere
-  // (or from the button), and the button turns it off.
+  // Background music: four slow chords with a soft arpeggio on top, rendered once in the page
+  // into a short WAV loop and played through an <audio> element. A plain media element keeps
+  // playing on iPhones whose ring/silent switch is on (Web Audio does not), and inside the
+  // Telegram / WhatsApp browsers. Sound needs a tap, so it starts on the viewer's first tap
+  // anywhere (or from the button), and the button turns it off.
   (function () {
     const btn = el("musicBtn"), label = el("musicLabel");
-    const AC = window.AudioContext || window.webkitAudioContext;
-    if (!AC) { btn.hidden = true; return; }
+    const OAC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+    if (!OAC) { btn.hidden = true; return; }
     const chords = [
       [130.81, 164.81, 196.00, 246.94],  // Cmaj7
       [110.00, 130.81, 164.81, 196.00],  // Am7
@@ -546,52 +548,69 @@
       [98.00, 123.47, 146.83, 164.81]    // G6
     ];
     const BAR = 4, STEP = BAR / 8, ARP = [0, 1, 2, 3, 2, 1, 2, 3];
-    let ctx, out, loop, nextBar = 0, bar = 0, playing = false;
+    const RATE = 22050, SECONDS = BAR * chords.length;
 
-    function voice(freq, start, len, peak, type) {
-      const o = ctx.createOscillator(), g = ctx.createGain();
-      o.type = type; o.frequency.value = freq;
-      g.gain.setValueAtTime(0, start);
-      g.gain.linearRampToValueAtTime(peak, start + (type === "sine" ? 0.02 : len * 0.3));
-      g.gain.exponentialRampToValueAtTime(0.0001, start + len);
-      o.connect(g); g.connect(out);
-      o.start(start); o.stop(start + len + 0.05);
-    }
-    function scheduleBar(t0) {
-      const chord = chords[bar++ % chords.length];
-      chord.forEach(f => voice(f, t0, BAR + 1.2, 0.045, "triangle"));
-      ARP.forEach((n, i) => voice(chord[n] * 4, t0 + i * STEP, 0.9, 0.035, "sine"));
-    }
-    function setup() {
-      ctx = new AC();
-      out = ctx.createGain(); out.gain.value = 0;
+    const audio = new Audio();
+    audio.loop = true;
+    audio.preload = "auto";
+    audio.setAttribute("playsinline", "");
+    let playing = false, userStopped = false;
+
+    function render() {
+      const ctx = new OAC(1, RATE * SECONDS, RATE);
+      const out = ctx.createGain(); out.gain.value = 0.9;
       const tone = ctx.createBiquadFilter(); tone.type = "lowpass"; tone.frequency.value = 2200;
       const echo = ctx.createDelay(); echo.delayTime.value = 0.36;
       const feedback = ctx.createGain(); feedback.gain.value = 0.3;
       out.connect(tone); tone.connect(ctx.destination);
       tone.connect(echo); echo.connect(feedback); feedback.connect(echo); echo.connect(ctx.destination);
+      const voice = (freq, start, len, peak, type) => {
+        const o = ctx.createOscillator(), g = ctx.createGain();
+        o.type = type; o.frequency.value = freq;
+        g.gain.setValueAtTime(0, start);
+        g.gain.linearRampToValueAtTime(peak, start + (type === "sine" ? 0.02 : len * 0.3));
+        g.gain.exponentialRampToValueAtTime(0.0001, start + len);
+        o.connect(g); g.connect(out);
+        o.start(start); o.stop(start + len + 0.05);
+      };
+      chords.forEach((chord, b) => {
+        const t0 = b * BAR;
+        chord.forEach(f => voice(f, t0, BAR + 1.2, 0.045, "triangle"));
+        ARP.forEach((n, i) => voice(chord[n] * 4, t0 + i * STEP, 0.9, 0.035, "sine"));
+      });
+      return new Promise(resolve => {
+        ctx.oncomplete = e => resolve(e.renderedBuffer);
+        ctx.startRendering();
+      });
+    }
+    // 16-bit mono WAV, so every phone browser can play it
+    function toWav(buffer) {
+      const data = buffer.getChannelData(0), n = data.length;
+      const view = new DataView(new ArrayBuffer(44 + n * 2));
+      const text = (at, s) => { for (let i = 0; i < s.length; i++) view.setUint8(at + i, s.charCodeAt(i)); };
+      text(0, "RIFF"); view.setUint32(4, 36 + n * 2, true); text(8, "WAVE");
+      text(12, "fmt "); view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);
+      view.setUint32(24, RATE, true); view.setUint32(28, RATE * 2, true); view.setUint16(32, 2, true); view.setUint16(34, 16, true);
+      text(36, "data"); view.setUint32(40, n * 2, true);
+      for (let i = 0; i < n; i++) view.setInt16(44 + i * 2, Math.max(-1, Math.min(1, data[i])) * 0x7FFF, true);
+      return new Blob([view], { type: "audio/wav" });
+    }
+    render().then(buffer => { audio.src = URL.createObjectURL(toWav(buffer)); });
+
+    function show(on) {
+      playing = on;
+      btn.setAttribute("aria-pressed", on ? "true" : "false");
+      label.textContent = on ? "Ўчириш" : "Мусиқа";
     }
     function play() {
-      if (!ctx) setup();
-      ctx.resume();
-      out.gain.cancelScheduledValues(ctx.currentTime);
-      out.gain.setTargetAtTime(0.9, ctx.currentTime, 0.6);
-      nextBar = Math.max(nextBar, ctx.currentTime + 0.1);
-      loop = setInterval(() => { while (nextBar < ctx.currentTime + 1.5) { scheduleBar(nextBar); nextBar += BAR; } }, 250);
-      playing = true;
-      btn.setAttribute("aria-pressed", "true");
-      label.textContent = "Ўчириш";
+      if (!audio.src) return Promise.resolve(false);
+      show(true);
+      return audio.play().then(() => true, () => { show(false); return false; });
     }
     function stop() {
-      clearInterval(loop);
-      out.gain.cancelScheduledValues(ctx.currentTime);
-      out.gain.setTargetAtTime(0, ctx.currentTime, 0.25);
-      nextBar = 0;
-      playing = false;
-      btn.setAttribute("aria-pressed", "false");
-      label.textContent = "Мусиқа";
+      audio.pause();
+      show(false);
     }
-    let userStopped = false;
     btn.addEventListener("click", () => {
       if (playing) { stop(); userStopped = true; } else play();
     });
@@ -600,13 +619,18 @@
     const firstEvents = ["click", "touchend", "keydown"];
     function onFirstTap(e) {
       if (playing || userStopped || (e.target.closest && e.target.closest("#musicBtn"))) return;
-      play();
-      ctx.resume().then(() => {
-        if (ctx.state === "running") firstEvents.forEach(n => document.removeEventListener(n, onFirstTap, true));
-        else stop();  // this gesture did not unlock sound (e.g. a scroll); try again on the next one
+      play().then(ok => {
+        // a gesture that does not unlock sound (e.g. a scroll) leaves the listeners for the next one
+        if (ok) firstEvents.forEach(n => document.removeEventListener(n, onFirstTap, true));
       });
     }
     firstEvents.forEach(n => document.addEventListener(n, onFirstTap, true));
+
+    // pause while the page is in the background, carry on when the doctor comes back
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) audio.pause();
+      else if (playing) audio.play().catch(() => show(false));
+    });
   })();
 </script>
 
